@@ -1,0 +1,9 @@
+# Local C# builds and test previews
+*.exe
+*.pdb
+ScreenOff.ico
+preview-*.png
+icon.png
+bin/
+obj/
+.vs/
