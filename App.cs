@@ -9,40 +9,36 @@ using Timer=System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle("Screen Off")]
 [assembly: AssemblyProduct("Screen Off")]
-[assembly: AssemblyDescription("Black out your local display or turn off the monitor while your PC stays awake.")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyDescription("Toggle a local black screen while your PC remains awake.")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace ScreenOff
 {
     internal static class Program
     {
-        internal const string SignalName=@"Local\ScreenOff.Privacy.6581498c-56ee-4252-b4b3-f6817e278e5c";
+        internal const string SignalName=@"Local\ScreenOff.Toggle.35b8d5bf-81cc-448c-a7ca-857067a179c9";
         [STAThread]
-        static int Main(string[] args)
+        static int Main()
         {
-            string command=args.Length>0 ? args[0].ToLowerInvariant() : "";
-            if(args.Length>1 || (command!="" && command!="--off" && command!="--wake" && command!="--privacy")) return 2;
             try
             {
                 bool first;
-                using(var restore=new EventWaitHandle(false,EventResetMode.AutoReset,SignalName,out first))
+                using(var showPanel=new EventWaitHandle(false,EventResetMode.AutoReset,SignalName,out first))
                 {
-                    if(!first) { restore.Set(); return 0; }
-                    if(command=="--wake") return 0;
+                    if(!first) { showPanel.Set(); return 0; }
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
                     float dpi;
                     using(Graphics g=Graphics.FromHwnd(IntPtr.Zero)) dpi=g.DpiX/96f;
                     using(var panel=new SwitchPanel(dpi))
-                    using(var context=new ApplicationContext(panel))
                     {
-                        panel.Start(restore,command);
-                        Application.Run(context);
-                        return panel.ExitCode;
+                        panel.Start(showPanel);
+                        Application.Run(panel);
                     }
                 }
+                return 0;
             }
             catch(Exception error)
             {
@@ -54,56 +50,65 @@ namespace ScreenOff
 
     internal sealed partial class SwitchPanel
     {
-        enum Mode { Ready, Privacy, Delay, ScreenOff, Closing }
-        private Mode mode;
-        private EventWaitHandle restore;
+        private EventWaitHandle showSignal;
         private readonly Timer pulse=new Timer();
-        private readonly Stopwatch elapsed=new Stopwatch();
+        private readonly Stopwatch sinceClick=new Stopwatch();
         private List<Curtain> covers=new List<Curtain>();
-        private IntPtr shortcutWindow, displayNotification;
-        private NotifyIcon tray;
-        private bool dark, request, displayChanged, finished;
-        private long lastTop;
-        private uint inputTime;
-        internal int ExitCode { get; private set; }
+        private Fullscreen shell;
+        private bool shortcut, request, displayChanged, finished, busy;
+        internal bool IsOff { get; private set; }
 
-        internal void Start(EventWaitHandle signal,string command)
+        internal void Start(EventWaitHandle show)
         {
-            restore=signal;
-            pulse.Interval=200; pulse.Tick+=Tick; pulse.Start();
-            IntPtr h=Handle;
-            if(command=="") Show();
-            else if(command=="--off") SchedulePowerOff();
-            else BeginInvoke(new Action(BeginPrivacy));
+            showSignal=show;
+            shortcut=Win.RegisterHotKey(Handle,Win.ToggleKey,0x4003,(uint)Keys.P);
+            SetStatus();
+            pulse.Interval=260; pulse.Tick+=Tick; pulse.Start();
         }
-
-        private void KeepAwake(bool withDisplay)
+        private void ToggleFromButton()
         {
-            uint flags=Win.Continuous|Win.SystemRequired;
-            if(withDisplay) flags|=Win.DisplayRequired;
-            if(Win.SetThreadExecutionState(flags)==0)
-                throw new InvalidOperationException("Windows could not keep the PC awake.");
-            request=true;
+            // Do not undo the first click when someone double-clicks the button.
+            if(sinceClick.IsRunning && sinceClick.ElapsedMilliseconds<SystemInformation.DoubleClickTime) return;
+            sinceClick.Restart();
+            Toggle();
         }
-        private void BeginPrivacy()
+        private void Toggle()
         {
-            if(mode!=Mode.Ready) return;
+            if(busy || finished) return;
+            busy=true;
             try
             {
-                // Ctrl + Alt + P, no auto-repeat. Never start without a way back.
-                if(!Win.RegisterHotKey(Handle,Win.PrivacyKey,0x4003,(uint)Keys.P))
-                    throw new InvalidOperationException("Ctrl + Alt + P is already in use. Free that shortcut before starting privacy mode.");
-                shortcutWindow=Handle;
-                KeepAwake(true);
-                mode=Mode.Privacy;
-                tray=new NotifyIcon { Icon=Icon,Text="Screen Off  •  Click to restore or press Ctrl + Alt + P" };
-                tray.MouseClick+=delegate { Finish(); };
-                tray.Visible=true;
-                Hide();
-                CoverDisplays();
-                pulse.Interval=350;
+                if(IsOff) Uncover();
+                else
+                {
+                    if(!shortcut) shortcut=Win.RegisterHotKey(Handle,Win.ToggleKey,0x4003,(uint)Keys.P);
+                    if(!shortcut) throw new InvalidOperationException("Another app is using Ctrl + Alt + P. Free the shortcut and try again. Your display is still on.");
+                    if(Win.SetThreadExecutionState(Win.Continuous|Win.SystemRequired|Win.DisplayRequired)==0)
+                        throw new InvalidOperationException("Windows could not keep the PC awake.");
+                    request=true;
+                    shell=new Fullscreen();
+                    shell.Mark(Handle,true);
+                    CoverDisplays();
+                    IsOff=true;
+                    pulse.Interval=75;
+                }
+                SetStatus();
             }
-            catch(Exception error) { Fail(error); }
+            catch(Exception error) { Recover(error); }
+            finally { busy=false; }
+        }
+        private void Uncover()
+        {
+            IsOff=false;
+            if(!finished) pulse.Interval=260;
+            foreach(Curtain c in covers) c.Dispose();
+            covers.Clear();
+            if(shell!=null)
+            {
+                if(IsHandleCreated) shell.Mark(Handle,false);
+                shell.Dispose(); shell=null;
+            }
+            if(request) { Win.SetThreadExecutionState(Win.Continuous); request=false; }
         }
         internal Func<IEnumerable<Rectangle>> DisplayAreas=AllDisplays;
         private static IEnumerable<Rectangle> AllDisplays()
@@ -118,7 +123,7 @@ namespace ScreenOff
             {
                 foreach(Rectangle bounds in DisplayAreas())
                 {
-                    Curtain c=new Curtain(bounds);
+                    Curtain c=new Curtain(bounds,shell);
                     fresh.Add(c); c.Cover();
                 }
                 if(fresh.Count==0) throw new InvalidOperationException("Windows could not find a display.");
@@ -127,136 +132,46 @@ namespace ScreenOff
             foreach(Curtain c in covers) c.Dispose();
             covers=fresh;
         }
-        private void SchedulePowerOff()
-        {
-            if(mode!=Mode.Ready) return;
-            mode=Mode.Delay;
-            Guid id=Win.ConsoleDisplay;
-            displayNotification=Win.RegisterPowerSettingNotification(Handle,ref id,0);
-            power.Text="Turning off…  Esc to cancel";
-            privacy.Enabled=power.Enabled=false;
-            dismiss.Focus();
-            elapsed.Restart();
-        }
-        private void TurnOff()
-        {
-            try
-            {
-                Hide();
-                KeepAwake(false);
-                mode=Mode.ScreenOff;
-                // Some power plans and other apps relight the panel immediately.
-                // Lay down a black cover before changing power to avoid a visible flash.
-                // Only use the cover if we can detect the user's next input.
-                inputTime=Win.LastInputTime();
-                if(inputTime!=0)
-                {
-                    try { CoverDisplays(); }
-                    catch(InvalidOperationException) { } // Native power is still available.
-                    catch(System.ComponentModel.Win32Exception) { }
-                }
-                inputTime=Win.LastInputTime();
-                if(inputTime==0 && covers.Count>0) { Finish(); return; }
-                elapsed.Restart(); pulse.Interval=130;
-                Win.Monitor(Handle,false);
-            }
-            catch(Exception error) { Fail(error); }
-        }
-        private void CheckDisplay(uint lastInput)
-        {
-            // A wake notification alone is not evidence of mouse or keyboard input.
-            // Only request a timestamp. Do not intercept keys or mouse events.
-            if(lastInput!=inputTime) { Finish(); return; }
-            if(covers.Count==0 || dark) return;
-            if(displayChanged || elapsed.ElapsedMilliseconds-lastTop>400)
-            {
-                lastTop=elapsed.ElapsedMilliseconds;
-                try
-                {
-                    if(displayChanged) CoverDisplays();
-                    else foreach(Curtain c in covers) c.StayOnTop();
-                }
-                catch(Exception error) { Fail(error); }
-            }
-        }
         private void Tick(object sender,EventArgs e)
         {
-            if(mode==Mode.Closing) return;
-            if(restore.WaitOne(0))
+            if(finished || busy) return;
+            if(showSignal.WaitOne(0))
             {
-                if(mode==Mode.Ready)
-                {
-                    if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
-                    Activate();
-                }
-                else
-                {
-                    if(mode==Mode.ScreenOff) Win.Monitor(Handle,true);
-                    Finish();
-                }
-                return;
+                if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
+                Show(); Activate();
             }
-            switch(mode)
+            if(!IsOff) return;
+            try
             {
-                case Mode.Delay:
-                    // Let the launching click or keystroke finish before sending the power command.
-                    if(elapsed.ElapsedMilliseconds>=1100) TurnOff();
-                    break;
-                case Mode.ScreenOff:
-                    CheckDisplay(Win.LastInputTime());
-                    break;
-                case Mode.Privacy:
-                    try
-                    {
-                        if(displayChanged) CoverDisplays();
-                        else foreach(Curtain c in covers) c.StayOnTop();
-                    }
-                    catch(Exception error) { Fail(error); }
-                    break;
+                if(displayChanged) CoverDisplays();
+                foreach(Curtain c in covers)
+                    if(c.NeedsRepair()) c.Raise();
             }
+            catch(Exception error) { Recover(error); }
         }
         protected override void WndProc(ref Message m)
         {
-            if(!finished && m.Msg==Win.Hotkey && m.WParam.ToInt64()==Win.PrivacyKey && mode==Mode.Privacy)
+            if(!finished && m.Msg==Win.Hotkey && m.WParam.ToInt64()==Win.ToggleKey && shortcut)
             {
-                BeginInvoke(new Action(Finish));
+                BeginInvoke(new Action(Toggle));
                 return;
             }
-            if(m.Msg==Win.DisplayChange && (mode==Mode.Privacy || mode==Mode.ScreenOff)) displayChanged=true;
-            if(m.Msg==Win.PowerBroadcast && mode==Mode.ScreenOff)
-            {
-                int state=Win.DisplayValue(m);
-                if(state==0) { dark=true; pulse.Interval=700; }
-                if(state==1 && dark)
-                {
-                    dark=false; pulse.Interval=130;
-                    if(covers.Count==0) BeginInvoke(new Action(Finish));
-                    else BeginInvoke(new Action(delegate {
-                        if(!finished) CheckDisplay(Win.LastInputTime());
-                    }));
-                }
-            }
+            if(m.Msg==Win.DisplayChange && IsOff) displayChanged=true;
             base.WndProc(ref m);
         }
-        private void Fail(Exception error)
+        private void Recover(Exception error)
         {
-            ExitCode=1;
-            CleanUp();
-            MessageBox.Show(error.Message,"Screen Off",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-            Close();
+            Uncover(); SetStatus();
+            MessageBox.Show(this,error.Message,"Screen Off",MessageBoxButtons.OK,MessageBoxIcon.Warning);
         }
-        private void Finish() { if(!finished) Close(); }
         private void CleanUp()
         {
             if(finished) return;
-            finished=true; mode=Mode.Closing;
+            finished=true;
             pulse.Dispose();
-            foreach(Curtain c in covers) c.Dispose();
-            covers.Clear();
-            if(tray!=null) { tray.Visible=false; tray.Dispose(); }
-            if(shortcutWindow!=IntPtr.Zero) Win.UnregisterHotKey(shortcutWindow,Win.PrivacyKey);
-            if(displayNotification!=IntPtr.Zero) Win.UnregisterPowerSettingNotification(displayNotification);
-            if(request) Win.SetThreadExecutionState(Win.Continuous);
+            Uncover();
+            if(shortcut && IsHandleCreated) Win.UnregisterHotKey(Handle,Win.ToggleKey);
+            shortcut=false;
         }
     }
 }

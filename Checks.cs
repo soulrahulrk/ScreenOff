@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -11,32 +10,25 @@ namespace ScreenOff
 {
     internal sealed partial class SwitchPanel
     {
-        internal void SimulateWake(bool input)
-        {
-            if(mode==Mode.Ready)
-            {
-                KeepAwake(false);
-                mode=Mode.ScreenOff;
-                inputTime=100;
-                CoverDisplays();
-            }
-            CheckDisplay(input ? 101U : 100U);
-        }
-        internal void ClickForTest(bool usePrivacy)
-        {
-            if(usePrivacy) privacy.PerformClick();
-            else power.PerformClick();
-        }
+        internal void Press() { power.PerformClick(); }
+        internal string Caption { get { return power.Text; } }
         internal int CoverCount { get { return covers.Count; } }
+        internal bool Shortcut { get { return shortcut; } }
+        internal bool CoversVisible()
+        {
+            foreach(Curtain c in covers) if(!c.Visible || c.BackColor!=Color.Black) return false;
+            return covers.Count>0;
+        }
     }
+
     internal static class Checks
     {
         [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr w,out uint affinity);
         [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
         static int passed;
-        static void Assert(bool condition,string message)
+        static void Assert(bool ok,string message)
         {
-            if(!condition) throw new Exception("FAIL  "+message);
+            if(!ok) throw new Exception("FAIL  "+message);
             Console.WriteLine("PASS  "+message); passed++;
         }
         static void Pump(int ms)
@@ -53,75 +45,108 @@ namespace ScreenOff
                 return b.GetPixel(0,0);
             }
         }
-        static void TestSession(bool hotkey)
+        static void OpenOffscreen(SwitchPanel panel,EventWaitHandle signal)
+        {
+            panel.StartPosition=FormStartPosition.Manual;
+            panel.ShowInTaskbar=false;
+            panel.Location=new Point(SystemInformation.VirtualScreen.Left-panel.Width-100,0);
+            panel.Start(signal); panel.Show(); Pump(45);
+            Assert(panel.Shortcut,"Ctrl + Alt + P is registered");
+        }
+        static void Preview(SwitchPanel panel,int percent)
+        {
+            using(var target=new Bitmap(panel.Width,panel.Height))
+            {
+                foreach(Control c in panel.Controls)
+                    Assert(panel.ClientRectangle.Contains(c.Bounds),"control fits at "+percent+"%  "+c.Text);
+                panel.DrawToBitmap(target,panel.ClientRectangle);
+                target.Save("preview-"+percent+(panel.IsOff ? "-off" : "")+".png",ImageFormat.Png);
+            }
+        }
+        static void Hotkey(SwitchPanel panel)
+        {
+            Win.SendMessage(panel.Handle,Win.Hotkey,new IntPtr(Win.ToggleKey),IntPtr.Zero);
+            Pump(145);
+        }
+        static void Session()
         {
             uint original=Win.SetThreadExecutionState(Win.Continuous);
-            Assert(original!=0,"can read current thread's power request");
-            using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,Program.SignalName))
+            bool first;
+            using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,Program.SignalName,out first))
             using(var panel=new SwitchPanel(1))
             {
-                panel.DisplayAreas=delegate { return new[]{new Rectangle(23,23,24,24),new Rectangle(48,23,24,24)}; };
-                if(hotkey)
-                {
-                    panel.StartPosition=FormStartPosition.Manual;
-                    panel.ShowInTaskbar=false;
-                    panel.Location=new Point(SystemInformation.VirtualScreen.Left-panel.Width-100,0);
-                    panel.Start(signal,"");
-                    Assert(panel.Visible,"normal launch opens the control panel");
-                    panel.ClickForTest(true);
-                }
-                else panel.Start(signal,"--privacy");
-                Pump(160);
-                Assert(!panel.Visible && panel.CoverCount==2,"privacy uses two test displays with the controller hidden");
+                Assert(first,"no other Screen Off instance");
+                panel.DisplayAreas=delegate {return new[]{new Rectangle(23,23,20,20),new Rectangle(47,23,20,20)};};
+                OpenOffscreen(panel,signal);
+                Assert(panel.Visible && !panel.IsOff && panel.Caption=="Turn display off","starts with one off action");
+                panel.Press(); panel.Press(); Pump(120);
+                Assert(panel.Visible && panel.IsOff && panel.Caption=="Turn display on","double-click leaves the panel running with an on action");
+                Assert(panel.CoverCount==2 && panel.CoversVisible(),"covers both test displays");
                 uint state=Win.SetThreadExecutionState(Win.Continuous|Win.SystemRequired|Win.DisplayRequired);
-                Assert((state&3)==3,"idle sleep and display timeout inhibited during privacy");
+                Assert((state&3)==3,"keeps the PC awake");
+                Preview(panel,100);
                 Win.SendMessage(panel.Handle,Win.DisplayChange,IntPtr.Zero,IntPtr.Zero);
-                Pump(390);
-                Assert(panel.CoverCount==2,"display change replaces both test covers");
-                if(hotkey) Win.SendMessage(panel.Handle,Win.Hotkey,new IntPtr(Win.PrivacyKey),IntPtr.Zero);
-                else
-                    using(var app=Process.Start(new ProcessStartInfo("Screen Off.exe",""){UseShellExecute=false}))
-                        Assert(app.WaitForExit(3000) && app.ExitCode==0,"desktop relaunch signals the running app");
-                Pump(550);
-                Assert(panel.IsDisposed && Application.OpenForms.Count==0,(hotkey?"hotkey message":"relaunch")+" removed covers and closed the session");
-                Assert((Win.SetThreadExecutionState(Win.Continuous)&3)==0,"keep-awake flags released");
+                Pump(210);
+                Assert(panel.CoverCount==2 && panel.CoversVisible(),"monitor change preserves both covers");
+                using(var app=Process.Start(new ProcessStartInfo("Screen Off.exe",""){UseShellExecute=false}))
+                    Assert(app.WaitForExit(5000) && app.ExitCode==0,"second launch signals the existing panel");
+                Pump(350);
+                Assert(panel.IsOff && panel.Visible,"reopening leaves the display state unchanged");
+                Pump(SystemInformation.DoubleClickTime);
+                panel.Press(); Pump(100);
+                Assert(!panel.IsOff && panel.CoverCount==0 && panel.Visible && !panel.IsDisposed,"button restores the display and keeps the panel open");
+                Assert((Win.SetThreadExecutionState(Win.Continuous)&3)==0,"released keep-awake request");
+                for(int i=0;i<3;i++)
+                {
+                    Hotkey(panel);
+                    Assert(panel.IsOff && panel.CoverCount==2,"hotkey turns off both displays");
+                    Hotkey(panel);
+                    Assert(!panel.IsOff && panel.CoverCount==0 && panel.Visible,"hotkey restores and leaves panel open");
+                }
+                Hotkey(panel); panel.Close(); Pump(100);
+                Assert(panel.IsDisposed && Application.OpenForms.Count==0,"closing the app removes all covers");
+                Assert((Win.SetThreadExecutionState(Win.Continuous)&3)==0,"no keep-awake request on exit");
             }
             Win.SetThreadExecutionState(original);
         }
-        static void TestCurtain()
+        static void Swatch()
         {
-            // A small test swatch covers only a patch owned by this process.
             using(Form test=new Form())
+            using(Fullscreen shell=new Fullscreen())
             {
                 test.ShowInTaskbar=false; test.FormBorderStyle=FormBorderStyle.None;
                 test.StartPosition=FormStartPosition.Manual;
-                test.Bounds=new Rectangle(22,22,60,60);
+                test.Bounds=new Rectangle(22,22,62,62);
                 test.TopMost=true; test.BackColor=Color.FromArgb(92,109,189);
                 test.Show(); Pump(120);
                 Point point=new Point(50,50);
                 Color before=Sample(point);
                 Assert(before.ToArgb()==test.BackColor.ToArgb(),"test swatch is visible");
-                using(Curtain c=new Curtain(new Rectangle(28,28,46,46)))
+                using(Curtain c=new Curtain(new Rectangle(28,28,46,46),shell))
                 {
-                    c.Cover(); Pump(160);
+                    c.Cover(); Pump(150);
                     uint affinity;
-                    Assert(c.Visible && c.BackColor==Color.Black && c.Bounds.Contains(point),"black overlay covers test area");
+                    Assert(c.Visible && c.BackColor==Color.Black && c.Bounds.Contains(point),"black cover spans test area");
                     Assert(GetWindowDisplayAffinity(c.Handle,out affinity) && affinity==0x11,"capture exclusion accepted by Windows");
-                    Assert(WindowFromPoint(point)==test.Handle,"mouse hit test reaches window underneath");
-                    Color after=Sample(point);
-                    Console.WriteLine("GDI capture before {0} during {1}",before,after);
-                    Assert(after.ToArgb()==before.ToArgb(),"Win32 screen copy still sees the original pixel");
+                    Assert(WindowFromPoint(point)==test.Handle,"mouse input reaches the window underneath");
+                    Assert(Sample(point).ToArgb()==before.ToArgb(),"screen copy still sees the original pixel");
+                    test.BringToFront(); Pump(80);
+                    Assert(c.NeedsRepair(),"detects a topmost window above the cover");
+                    c.Raise(); Pump(80);
+                    Assert(Win.IsAbove(c.Handle,test.Handle),"puts the cover back above competing windows");
                 }
-            }
-            using(var panel=new SwitchPanel(1))
-            {
-                panel.DisplayAreas=delegate { return new[]{new Rectangle(23,23,20,20)}; };
-                IntPtr owned=panel.Handle;
-                panel.SimulateWake(false);
-                Assert(!panel.IsDisposed && Application.OpenForms.Count==1,"spontaneous wake keeps the black cover");
-                panel.SimulateWake(true);
-                Assert(panel.IsDisposed && Application.OpenForms.Count==0,"new user input dismisses the power fallback");
-                Assert((Win.SetThreadExecutionState(Win.Continuous)&3)==0,"power fallback releases idle request");
+                IntPtr taskbar=Win.FindWindowEx(IntPtr.Zero,IntPtr.Zero,"Shell_TrayWnd",null);
+                Win.WindowBounds b;
+                if(taskbar!=IntPtr.Zero && Win.GetWindowRect(taskbar,out b) && b.Area.Width>0 && b.Area.Height>0)
+                {
+                    Rectangle patch=new Rectangle(b.left+b.Area.Width/2-4,b.top+b.Area.Height/2-4,8,8);
+                    using(var c=new Curtain(patch,shell))
+                    {
+                        c.Cover(); Pump(95);
+                        if(c.NeedsRepair()) c.Raise();
+                        Assert(Win.IsAbove(c.Handle,taskbar),"local black cover is above the Windows taskbar");
+                    }
+                }
             }
         }
         [STAThread] static int Main(string[] args)
@@ -130,44 +155,18 @@ namespace ScreenOff
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                if(args.Length==1 && args[0]=="swatch") { TestCurtain(); TestSession(true); TestSession(false); return 0; }
-                foreach(float scale in new[]{1f,1.25f,1.5f,2f})
-                using(var form=new SwitchPanel(scale))
-                using(var target=new Bitmap(form.Width,form.Height))
+                if(args.Length>0) { Swatch(); Session(); }
+                else
                 {
-                    form.StartPosition=FormStartPosition.Manual;
-                    form.ShowInTaskbar=false;
-                    form.Location=new Point(SystemInformation.VirtualScreen.Left-form.Width-100,0);
-                    form.Show();
-                    Pump(25);
-                    foreach(Control c in form.Controls)
-                        Assert(form.ClientRectangle.Contains(c.Bounds),"button fits at "+scale+"x  "+c.Text);
-                    form.DrawToBitmap(target,form.ClientRectangle);
-                    target.Save("preview-"+(int)(scale*100)+".png",ImageFormat.Png);
+                    foreach(float scale in new[]{1f,1.25f,1.5f,2f})
+                    using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset))
+                    using(var form=new SwitchPanel(scale))
+                    {
+                        OpenOffscreen(form,signal);
+                        Preview(form,(int)(scale*100));
+                        form.Close();
+                    }
                 }
-                using(Bitmap image=Art.IconImage(96)) image.Save("icon.png",ImageFormat.Png);
-                using(var cancel=new EventWaitHandle(false,EventResetMode.AutoReset))
-                using(var panel=new SwitchPanel(1))
-                {
-                    IntPtr h=panel.Handle;
-                    bool registered=Win.RegisterHotKey(h,Win.PrivacyKey,0x4003,(uint)Keys.P);
-                    if(registered) Win.UnregisterHotKey(h,Win.PrivacyKey);
-                    Assert(registered,"Ctrl + Alt + P available and released");
-                    Guid id=Win.ConsoleDisplay;
-                    IntPtr notification=Win.RegisterPowerSettingNotification(h,ref id,0);
-                    Assert(notification!=IntPtr.Zero && Win.UnregisterPowerSettingNotification(notification),"power notifications work");
-                    panel.StartPosition=FormStartPosition.Manual;
-                    panel.ShowInTaskbar=false;
-                    panel.Location=new Point(SystemInformation.VirtualScreen.Left-panel.Width-100,0);
-                    panel.Start(cancel,"");
-                    panel.ClickForTest(false);
-                    cancel.Set(); Pump(460);
-                    Assert(panel.IsDisposed,"relaunch cancels pending power off");
-                }
-                using(var app=Process.Start(new ProcessStartInfo("Screen Off.exe","--wake"){UseShellExecute=false}))
-                    Assert(app.WaitForExit(3500) && app.ExitCode==0,"wake with no active session exits cleanly");
-                using(var app=Process.Start(new ProcessStartInfo("Screen Off.exe","--invalid"){UseShellExecute=false}))
-                    Assert(app.WaitForExit(3500) && app.ExitCode==2,"unknown option is rejected");
                 Console.WriteLine("Passed {0} checks",passed); return 0;
             }
             catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
